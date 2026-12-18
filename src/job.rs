@@ -7,6 +7,8 @@
 //! netlist:       block.v            # gate-level structural Verilog
 //! lib:           sky130_hd.lib      # one or more (comma-separated)
 //! clock:         clk 10.0           # clock port + period (ns) -> frequency
+//! sdc:           block.sdc          # instead of clock: the clock from the constraints (shared SDC reader)
+//! sdc_clock:     core_clk           # with sdc: which clock, when it defines more than one
 //! vdd:           1.8                # supply voltage (V); optional, else from the lib
 //! vcd:           block.vcd          # optional: vectored activity (VCD toggle counts)
 //! saif:          block.saif         # optional: vectored activity (SAIF); exclusive with vcd
@@ -59,6 +61,11 @@ pub struct PwrJob {
     pub libs: Vec<String>,
     pub clock_port: String,
     pub period_ns: f64,
+    /// `sdc:` the constraints the clock comes from, instead of `clock:` (then `clock_port` is empty and
+    /// `period_ns` 0 until [`crate::engine::clock_of`] reads it with the libraries' time unit).
+    pub sdc: Option<String>,
+    /// `sdc_clock:` the clock to take when the constraints define more than one.
+    pub sdc_clock: Option<String>,
     pub vdd: Option<f64>,     // supply (V); None -> take the lib's nominal
     pub vcd: Option<String>,  // vectored activity source (VCD)
     pub saif: Option<String>, // vectored activity source (SAIF); exclusive with vcd
@@ -183,7 +190,17 @@ impl PwrJob {
         if libs.is_empty() {
             return Err(JobError("at least one lib is required".into()));
         }
-        let (clock_port, period_ns) = clock.ok_or_else(|| JobError("missing key: clock".into()))?;
+        let sdc = kv.get("sdc").filter(|s| !s.is_empty()).cloned();
+        let sdc_clock = kv.get("sdc_clock").filter(|s| !s.is_empty()).cloned();
+        let (clock_port, period_ns) = match (clock, &sdc) {
+            (Some(_), Some(_)) => return Err(JobError("give the clock once: 'clock' or 'sdc', not both".into())),
+            (Some(c), None) => c,
+            (None, Some(_)) => (String::new(), 0.0),
+            (None, None) => return Err(JobError("missing key: clock (or sdc)".into())),
+        };
+        if sdc_clock.is_some() && sdc.is_none() {
+            return Err(JobError("'sdc_clock' needs 'sdc'".into()));
+        }
 
         let vcd = kv.get("vcd").filter(|s| !s.is_empty()).cloned();
         let saif = kv.get("saif").filter(|s| !s.is_empty()).cloned();
@@ -309,6 +326,8 @@ impl PwrJob {
             libs,
             clock_port,
             period_ns,
+            sdc,
+            sdc_clock,
             vdd: kv.get("vdd").and_then(|s| s.parse().ok()),
             vcd,
             saif,

@@ -43,7 +43,8 @@ usage:
   vyges loom power check JOB
   vyges loom power demo       [-o OUT] [--json]
 
-A JOB is a small declarative `.pwr` file (netlist + lib(s) + clock + activity).
+A JOB is a small declarative `.pwr` file (netlist + lib(s) + clock + activity); the clock is `clock: PORT
+PERIOD_NS`, or `sdc: FILE` (with `sdc_clock: NAME` when it defines several) read by the shared SDC reader.
 With `vcd:` or `saif:` it uses measured per-net toggle rates; otherwise a
 vectorless `activity:` factor × clock. With `emit_activity:` it writes the
 per-instance map that vyges-em-ir consumes (closing char -> power -> em-ir).
@@ -386,12 +387,15 @@ pub fn main() {
             };
             match PwrJob::load(path) {
                 Ok(j) => println!(
-                    "OK  design={} netlist={} libs={} clock={}@{}ns activity={}",
+                    "OK  design={} netlist={} libs={} clock={} activity={}",
                     j.design,
                     j.netlist,
                     j.libs.len(),
-                    j.clock_port,
-                    j.period_ns,
+                    match &j.sdc {
+                        // the period is in the library's time unit, known once the libraries are read
+                        Some(f) => format!("from sdc {f}{}", j.sdc_clock.as_deref().map(|c| format!(" ({c})")).unwrap_or_default()),
+                        None => format!("{}@{}ns", j.clock_port, j.period_ns),
+                    },
                     j.activity_desc()
                 ),
                 Err(e) => {

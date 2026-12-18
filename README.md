@@ -43,6 +43,8 @@ design:           block
 netlist:          block.v        # gate-level structural Verilog
 lib:              tiny.lib        # one or more (comma-separated; from vyges-char)
 clock:            clk 10.0        # port + period (ns) -> frequency
+# sdc:            block.sdc       # instead of clock: the clock of the constraints (period in the lib's time unit)
+# sdc_clock:      core_clk        # with sdc: which clock, when the constraints define several
 vdd:              1.8             # supply (V); optional, else the lib's nominal
 vcd:              block.vcd       # vectored activity (omit -> vectorless)
 # saif:           block.saif      # vectored activity from SAIF instead (exclusive with vcd)

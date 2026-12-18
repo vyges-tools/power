@@ -15,6 +15,38 @@ use crate::spef::Spef;
 use crate::vcd::Vcd;
 use vyges_events::{Event, Severity};
 
+
+/// The clock the analysis uses, `(port, frequency in Hz)`: the job's `clock:`, or the one clock of its `sdc:`
+/// constraints read with the shared SDC reader (`sdc_clock:` names it when there are several). An SDC period is
+/// in the library's time unit, as the timer reads it, so it is scaled by the loaded library's `time_unit`. A
+/// clock the analysis cannot place on one input port (virtual, several sources, an internal pin) is refused.
+pub fn clock_of(job: &PwrJob, lib: &Lib) -> Result<(String, f64), String> {
+    let Some(path) = &job.sdc else { return Ok((job.clock_port.clone(), job.freq_hz())) };
+    let sdc = vyges_loom::sdc::Sdc::load(&job.resolve(path)).map_err(|e| format!("sdc {path}: {}", e.0))?;
+    let names = || sdc.clocks.iter().map(|c| c.name.as_str()).collect::<Vec<_>>().join(", ");
+    let clk = match &job.sdc_clock {
+        Some(n) => sdc.clocks.iter().find(|c| &c.name == n).ok_or_else(|| format!("sdc {path}: no clock {n} (clocks: {})", names()))?,
+        None => match sdc.clocks.as_slice() {
+            [c] => c,
+            [] => return Err(format!("sdc {path}: no clock defined")),
+            _ => return Err(format!("sdc {path}: {} clocks ({}); name one with 'sdc_clock'", sdc.clocks.len(), names())),
+        },
+    };
+    if clk.is_virtual() {
+        return Err(format!("sdc {path}: clock {} is virtual (no source port)", clk.name));
+    }
+    if clk.sources.len() > 1 {
+        return Err(format!("sdc {path}: clock {} is on {} sources; the analysis takes one clock port", clk.name, clk.sources.len()));
+    }
+    if clk.source.contains('/') {
+        return Err(format!("sdc {path}: clock {} is on the pin {}, not a port", clk.name, clk.source));
+    }
+    if clk.period <= 0.0 {
+        return Err(format!("sdc {path}: clock {} has period {}", clk.name, clk.period));
+    }
+    Ok((clk.source.clone(), 1.0 / (clk.period * lib.units.time_s)))
+}
+
 pub fn analyze_job(job: &PwrJob) -> Result<PowerReport, String> {
     let nl = netlist::load(&job.resolve(&job.netlist)).map_err(|e| e.to_string())?;
 
@@ -38,7 +70,7 @@ pub fn analyze_job(job: &PwrJob) -> Result<PowerReport, String> {
     let lib = lib.ok_or_else(|| "no libraries loaded".to_string())?;
 
     let vdd = job.vdd.unwrap_or(lib.voltage);
-    let freq = job.freq_hz();
+    let (clock_port, freq) = clock_of(job, &lib)?;
     // Emit a structured vyges-events warning when leaf names collide across scopes and
     // no `scope:` disambiguates them — those nets fall back to the vectorless factor.
     // `objects` carries the ambiguous net leaves for cross-stage co-reference.
@@ -119,7 +151,7 @@ pub fn analyze_job(job: &PwrJob) -> Result<PowerReport, String> {
             vdd,
             wire_cap_f,
             spef: spef.as_ref(),
-            clock_port: Some(&job.clock_port),
+            clock_port: Some(&clock_port),
         },
     ))
 }
@@ -253,7 +285,7 @@ pub fn analyze_sweep_job(job: &PwrJob) -> Result<SweepReport, String> {
     }
     let lib = lib.ok_or_else(|| "no libraries loaded".to_string())?;
     let vdd = job.vdd.unwrap_or(lib.voltage);
-    let freq = job.freq_hz();
+    let (clock_port, freq) = clock_of(job, &lib)?;
     let spef = match &job.spef {
         Some(p) => {
             let mut s = Spef::load(&job.resolve(p)).map_err(|e| e.to_string())?;
@@ -268,7 +300,7 @@ pub fn analyze_sweep_job(job: &PwrJob) -> Result<SweepReport, String> {
         vdd,
         wire_cap_f: job.default_wire_cap_pf * 1.0e-12,
         spef: spef.as_ref(),
-        clock_port: Some(&job.clock_port),
+        clock_port: Some(&clock_port),
     };
 
     let sweep = Vcd::load_sweep(
@@ -865,6 +897,42 @@ endmodule
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Rule (OpenSTA reads SDC times in the library's time unit, as `read_sdc` after `read_liberty` does): an
+    /// `sdc:` job takes its clock's source port and its period scaled by the library's `time_unit`; the same
+    /// SDC under a 1 ps library is a clock 1000 times faster. Several clocks need `sdc_clock`; a virtual clock,
+    /// a clock on a pin or on several ports is refused; a `clock:` job is unchanged.
+    #[test]
+    fn the_clock_comes_from_the_sdc_in_the_library_time_unit() {
+        let dir = std::env::temp_dir().join(format!("pwr-sdc-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let job = |sdc: &str, extra: &str| {
+            std::fs::write(dir.join("c.sdc"), sdc).unwrap();
+            PwrJob::parse(&format!("design: d\nnetlist: d.v\nlib: d.lib\nsdc: c.sdc\n{extra}"), dir.to_str().unwrap()).unwrap()
+        };
+        let ns = Lib::parse(DEMO_LIB).expect("lib");
+        let ps = Lib::parse(&DEMO_LIB.replace("time_unit : \"1ns\"", "time_unit : \"1ps\"")).expect("lib");
+        assert!(ps.units.time_s < 1e-11, "the ps library really is in ps");
+        let one = job("create_clock -name core -period 4 [get_ports clk]\n", "");
+        let (port, f) = clock_of(&one, &ns).unwrap();
+        assert_eq!((port.as_str(), (f / 1e6).round()), ("clk", 250.0));
+        let (_, fps) = clock_of(&one, &ps).unwrap();
+        assert_eq!((fps / 1e9).round(), 250.0, "4 ps: 250 GHz");
+        let two = "create_clock -name a -period 4 [get_ports clk]\ncreate_clock -name b -period 10 [get_ports clk2]\n";
+        assert!(clock_of(&job(two, ""), &ns).unwrap_err().contains("sdc_clock"));
+        let (p2, f2) = clock_of(&job(two, "sdc_clock: b\n"), &ns).unwrap();
+        assert_eq!((p2.as_str(), (f2 / 1e6).round()), ("clk2", 100.0));
+        assert!(clock_of(&job(two, "sdc_clock: c\n"), &ns).unwrap_err().contains("no clock c"));
+        assert!(clock_of(&job("create_clock -name v -period 4\n", ""), &ns).unwrap_err().contains("virtual"));
+        assert!(clock_of(&job("create_clock -name m -period 4 [get_ports {clk clk2}]\n", ""), &ns).unwrap_err().contains("2 sources"));
+        assert!(clock_of(&job("create_clock -name p -period 4 [get_pins u1/Y]\n", ""), &ns).unwrap_err().contains("pin"));
+        // the job's own clock is used as before
+        let plain = PwrJob::parse("design: d\nnetlist: d.v\nlib: d.lib\nclock: ck 2.0\n", "").unwrap();
+        assert_eq!(clock_of(&plain, &ns).unwrap(), ("ck".to_string(), 5e8));
+        // both, or sdc_clock without sdc: refused when the job is read
+        assert!(PwrJob::parse("design: d\nnetlist: d.v\nlib: d.lib\nclock: ck 2.0\nsdc: c.sdc\n", "").is_err());
+        assert!(PwrJob::parse("design: d\nnetlist: d.v\nlib: d.lib\nclock: ck 2.0\nsdc_clock: a\n", "").is_err());
+    }
 
     fn grouped(lib_text: &str) -> PowerReport {
         let nl = netlist::parse(GROUPED_V).expect("netlist");
