@@ -331,7 +331,7 @@ pub fn main() {
     "type": "object",
     "required": ["job"],
     "properties": {
-      "job": { "type": "string", "description": "path to the .pwr job file (netlist + lib(s) + clock + activity; an activity_sweep: key reports power per window over the workload and gates on the peak)" },
+      "job": { "type": "string", "description": "path to the .pwr job file (netlist + lib(s) + clock, or sdc: for the clock of the constraints + activity; an activity_sweep: key reports power per window over the workload and gates on the peak)" },
       "out": { "type": "string", "description": "path to write the report to (default: stdout)" }
     }
   },
@@ -340,7 +340,7 @@ pub fn main() {
     "id": "power-analysis",
     "not_applicable": true
   },
-  "consumes": ["netlist", "liberty", "vcd"]
+  "consumes": ["netlist", "liberty", "vcd", "sdc"]
 }
 "#;
         print!("{DESCRIBE}");
